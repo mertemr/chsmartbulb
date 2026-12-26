@@ -16,7 +16,7 @@ use std::time::Instant;
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use crate::color::{Color, BLUE, OFF, RED};
+use crate::color::{Color, OFF};
 use crate::effects::{along, Effect};
 use crate::error::{invalid, Result};
 
@@ -39,32 +39,10 @@ const BEAT_GAP: f64 = 0.15;
 /// A beat needs the bass above this fraction of its recent peak.
 const BEAT_FLOOR: f64 = 0.05;
 const ONSET_CAP: f64 = 100.0;
-/// Seconds a blended position takes to settle, unless an effect asks for another.
-pub const PAN_SMOOTHING: f64 = 0.15;
 const DARK: f64 = 1.0 / 255.0;
 /// The loudness shown at full brightness. The levels are relative to the recent peak, so
 /// ordinary loud music sits a little below this and only single moments come near 1.
 const LOUD: f64 = 0.8;
-pub const TEMPO_SLOW: Color = Color::rgb(255, 60, 0);
-pub const TEMPO_FAST: Color = Color::rgb(0, 160, 255);
-/// Seconds between beats that count as a tempo: 240 to 40 bpm.
-const TEMPO_INTERVALS: (f64, f64) = (0.25, 1.5);
-/// Share of a new interval in the estimate.
-const TEMPO_BLEND: f64 = 0.3;
-/// Seconds; the long average the lull is measured against.
-const DROP_SLOW: f64 = 8.0;
-/// A lull: the short average under this share of the long one.
-const LULL_RATIO: f64 = 0.35;
-/// And the long one above this, so there was something to fall from.
-const LULL_FLOOR: f64 = 0.05;
-/// Seconds a lull must last.
-const LULL_HOLD: f64 = 0.5;
-/// Seconds `lulled` is remembered once the lull is over.
-const LULL_MEMORY: f64 = 30.0;
-/// A drop's beat must be this loud.
-const DROP_ENERGY: f64 = 0.6;
-const FLASH_HZ: f64 = 8.0;
-
 /// A source of seconds on a steady time base.
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
@@ -111,6 +89,37 @@ fn lifted(mixed: Color, colors: &[Color]) -> Color {
         mixed
     } else {
         mixed.full()
+    }
+}
+
+/// Where a measurement stands between the lowest and the highest it has lately been.
+///
+/// How loud a passage is on average, or how far the sound leans, differs from song to song and
+/// moves little within one, so fixed limits show most music as one end or as one middle.
+struct Range {
+    low: f64,
+    high: f64,
+    /// The narrowest the range gets: less than this is noise, not a change in the music.
+    least: f64,
+}
+
+/// Seconds for the range to close in on what the music does now.
+const RANGE_MEMORY: f64 = 15.0;
+
+impl Range {
+    fn new(low: f64, high: f64, least: f64) -> Self {
+        Self { low, high, least }
+    }
+
+    /// Take in `value` (0..1), `step` seconds after the last one, and place it, 0..1.
+    fn place(&mut self, value: f64, step: f64) -> f64 {
+        let forget = 1.0 - (-step / RANGE_MEMORY).exp();
+        self.low = value.min(self.low + (value - self.low) * forget);
+        self.high = value.max(self.high + (value - self.high) * forget);
+        let span = (self.high - self.low).max(self.least);
+        // steady music sits in the middle, but silence is the low end and full scale the high one
+        let middle = ((self.low + self.high) / 2.0).clamp(span / 2.0, 1.0 - span / 2.0);
+        ((value - middle) / span + 0.5).clamp(0.0, 1.0)
     }
 }
 
@@ -439,19 +448,16 @@ pub enum Follow {
     Balance,
     /// Whether the weight of the sound lies in the bass or in the treble.
     Brightness,
-    /// How fast the beats come.
-    Tempo,
 }
 
 /// The names [`Follow`] goes by, in the order front ends offer them.
-pub const FOLLOWS: [&str; 3] = ["balance", "brightness", "tempo"];
+pub const FOLLOWS: [&str; 2] = ["brightness", "balance"];
 
 impl Follow {
     pub fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "balance" => Follow::Balance,
             "brightness" => Follow::Brightness,
-            "tempo" => Follow::Tempo,
             _ => return None,
         })
     }
@@ -465,12 +471,6 @@ pub struct Blend {
     /// The colour at the low end of what is followed, and at the high end.
     pub low: Color,
     pub high: Color,
-    /// How far a balance or a brightness is stretched before it reaches an end.
-    /// Real music seldom leans far either way, so the measured position needs room.
-    pub width: f64,
-    /// The tempos (bpm) shown as `low` and as `high`.
-    pub slow: f64,
-    pub fast: f64,
     /// Seconds the colour takes to settle on a new position.
     pub smoothing: f64,
     /// How fast the brightness falls after a loud moment, per second.
@@ -479,16 +479,10 @@ pub struct Blend {
 
 /// Blend between two colours by one measurement of the sound; brightness follows the loudness.
 ///
-/// The three measurements sit on the same machine: `follow` picks which one moves the colour.
-/// Silence says nothing about the position, so the last one is kept until a sound comes back.
-pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64, sensitivity: f64) -> Result<Effect> {
-    let Blend { follow, low, high, width, slow, fast, smoothing, release } = blend;
-    if width <= 0.0 {
-        return Err(invalid("width must be positive"));
-    }
-    if slow >= fast {
-        return Err(invalid("slow must be below fast"));
-    }
+/// The ends are the furthest the music has lately leaned either way. Silence says nothing
+/// about the position, so the last one is kept until a sound comes back.
+pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64) -> Result<Effect> {
+    let Blend { follow, low, high, smoothing, release } = blend;
     if smoothing < 0.0 {
         return Err(invalid("smoothing must not be negative"));
     }
@@ -496,48 +490,26 @@ pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64, sensitivi
         return Err(invalid("release must be positive"));
     }
     source.set_delay(delay)?;
-    source.set_sensitivity(sensitivity)?;
     let (low, high) = (low.full(), high.full());
-    let mut estimate: Option<f64> = None; // seconds between beats
-    let mut previous: Option<f64> = None;
-    let mut seen = source.heard().beats;
-    let mut position = if follow == Follow::Brightness { 0.0 } else { 0.5 };
+    let mut range = match follow {
+        Follow::Brightness => Range::new(0.35, 0.65, 0.15),
+        Follow::Balance => Range::new(0.45, 0.55, 0.05),
+    };
+    let mut position = 0.5;
     let mut shown = 0.0f64;
     let mut last = 0.0;
     Ok(Box::new(move |t| {
         let step = (t - last).max(0.0);
         last = t;
-        let heard = source.heard();
-        let levels = heard.levels;
+        let levels = source.heard().levels;
         let loudness = levels.loudness();
         let faded = (shown - release * step).max(0.0);
-        let target = match follow {
-            Follow::Balance => (loudness > 0.0).then(|| (0.5 + 0.5 * width * levels.balance).clamp(0.0, 1.0)),
-            Follow::Brightness => {
-                let total = levels.bass + levels.mid + levels.treble;
-                (total > 0.0).then(|| (width * (0.5 * levels.mid + levels.treble) / total).clamp(0.0, 1.0))
-            }
-            Follow::Tempo => {
-                if heard.beats != seen {
-                    if heard.beats > seen {
-                        if let Some(before) = previous {
-                            let interval = (heard.last_beat - before) / (heard.beats - seen) as f64;
-                            if (TEMPO_INTERVALS.0..=TEMPO_INTERVALS.1).contains(&interval) {
-                                estimate = Some(match estimate {
-                                    Some(old) => (1.0 - TEMPO_BLEND) * old + TEMPO_BLEND * interval,
-                                    None => interval,
-                                });
-                            }
-                        }
-                    }
-                    seen = heard.beats;
-                    previous = Some(heard.last_beat);
-                }
-                // until a tempo is heard the colour waits where it started
-                estimate.map(|interval| ((60.0 / interval - slow) / (fast - slow)).clamp(0.0, 1.0))
-            }
-        };
-        if let Some(target) = target {
+        if loudness > 0.0 {
+            let lean = match follow {
+                Follow::Balance => 0.5 + 0.5 * levels.balance,
+                Follow::Brightness => (0.5 * levels.mid + levels.treble) / (levels.bass + levels.mid + levels.treble),
+            };
+            let target = range.place(lean, step);
             if opened(faded) < DARK || smoothing <= 0.0 {
                 position = target; // out of the dark a sound starts where it is
             } else {
@@ -548,79 +520,6 @@ pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64, sensitivi
         let level = opened(shown);
         if level >= DARK {
             lifted(low.mix(&high, position), &[low, high]).scaled(level)
-        } else {
-            OFF
-        }
-    }))
-}
-
-/// Open up as the music builds and flash when it comes back in after a lull.
-///
-/// `build` is the seconds the light takes to follow the energy, `flash` how long the flash
-/// lasts. The thresholds are tuned on synthetic music, not on real tracks.
-pub fn music_drop(
-    source: Arc<AudioSource>,
-    color: Color,
-    flash: f64,
-    build: f64,
-    delay: f64,
-    sensitivity: f64,
-) -> Result<Effect> {
-    if flash <= 0.0 {
-        return Err(invalid("flash must be positive"));
-    }
-    if build <= 0.0 {
-        return Err(invalid("build must be positive"));
-    }
-    source.set_delay(delay)?;
-    source.set_sensitivity(sensitivity)?;
-    let color = color.full();
-    let mut fast = 0.0f64;
-    let mut slow = 0.0f64;
-    let mut lull = 0.0f64;
-    let mut since = 0.0f64;
-    let mut lulled = false;
-    let mut seen = source.heard().beats;
-    let mut began = f64::NEG_INFINITY;
-    let mut last = 0.0;
-    Ok(Box::new(move |t| {
-        let step = (t - last).max(0.0);
-        last = t;
-        let heard = source.heard();
-        let energy = heard.levels.loudness();
-        fast += (energy - fast) * (1.0 - (-step / build).exp());
-        slow += (energy - slow) * (1.0 - (-step / DROP_SLOW).exp());
-        if slow > LULL_FLOOR && fast < LULL_RATIO * slow {
-            lull += step;
-            since = 0.0;
-            if lull >= LULL_HOLD {
-                lulled = true;
-            }
-        } else {
-            lull = 0.0;
-            if lulled {
-                since += step;
-                if since >= LULL_MEMORY {
-                    // the lull is long forgotten: a beat now is not a drop
-                    lulled = false;
-                    since = 0.0;
-                }
-            }
-        }
-        let arrived = heard.beats != seen;
-        seen = heard.beats;
-        if arrived && lulled && energy >= DROP_ENERGY {
-            lulled = false;
-            since = 0.0;
-            began = t;
-        }
-        if t - began < flash {
-            return if ((t - began) * FLASH_HZ).rem_euclid(1.0) < 0.5 { color } else { OFF };
-        }
-        // stops short of full, which is the flash's
-        let glow = 0.15 * (slow / LULL_FLOOR).min(1.0) + 0.75 * (fast / LOUD).min(1.0);
-        if glow >= DARK {
-            color.scaled(glow)
         } else {
             OFF
         }
@@ -740,7 +639,7 @@ pub const BANDS_LOW: Color = Color::rgb(255, 0, 40);
 pub const BANDS_HIGH: Color = Color::rgb(0, 120, 255);
 
 /// How loud the music has been lately picks the colour: the first of `colors` for a calm
-/// passage, the last for an intense one. The brightness follows the sound as it is now.
+/// passage, the last for an intense one, by the standards of the music itself. The brightness follows the sound as it is now.
 ///
 /// `smoothing` is how many seconds of music the colour looks back on.
 pub fn music_energy(
@@ -762,6 +661,7 @@ pub fn music_energy(
     }
     let colors: Vec<Color> = colors.iter().map(Color::full).collect();
     let mut energy = 0.0f64;
+    let mut range = Range::new(0.15, 0.7, 0.2);
     let mut shown = 0.0f64;
     let mut last = 0.0;
     Ok(Box::new(move |t| {
@@ -769,21 +669,18 @@ pub fn music_energy(
         last = t;
         let loudness = source.heard().levels.loudness();
         energy += (loudness - energy) * (1.0 - (-step / smoothing).exp());
+        let place = range.place(energy, step);
         shown = loudness.max(shown - ENERGY_RELEASE * step);
         let level = floor + (1.0 - floor) * opened(shown);
         if level < DARK {
             return OFF;
         }
-        // the levels are relative to the recent peak, so their average seldom leaves this span
-        let place = (energy - ENERGY_SPAN.0) / (ENERGY_SPAN.1 - ENERGY_SPAN.0);
         lifted(along(&colors, place), &colors).scaled(level)
     }))
 }
 
 /// How fast the brightness of the energy effect falls, per second.
 const ENERGY_RELEASE: f64 = 3.0;
-/// The average loudness shown as the first and as the last colour.
-const ENERGY_SPAN: (f64, f64) = (0.15, 0.7);
 /// Default colours of the energy effect, calm to intense.
 pub const ENERGY_COLORS: [Color; 3] = [Color::rgb(0, 60, 255), Color::rgb(200, 0, 255), Color::rgb(255, 30, 0)];
 
@@ -813,6 +710,7 @@ pub fn music_chill(
         return Err(invalid("smoothing must not be negative"));
     }
     let mut shown = 0.0f64;
+    let mut range = Range::new(0.15, 0.7, 0.2);
     let mut last = 0.0;
     Ok(Box::new(move |t| {
         let step = (t - last).max(0.0);
@@ -820,7 +718,7 @@ pub fn music_chill(
         let loudness = source.heard().levels.loudness();
         let blend = if smoothing > 0.0 { 1.0 - (-step / smoothing).exp() } else { 1.0 };
         shown += (loudness - shown) * blend;
-        let level = floor + (1.0 - floor) * (shown / LOUD).min(1.0);
+        let level = floor + (1.0 - floor) * range.place(shown, step);
         if level < DARK {
             return OFF;
         }
@@ -828,14 +726,10 @@ pub fn music_chill(
     }))
 }
 
-/// Default colours of the stereo effect.
-pub const STEREO_LEFT: Color = BLUE;
-pub const STEREO_RIGHT: Color = RED;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::color::WHITE;
+    use crate::color::{BLUE, RED, WHITE};
     use crate::effects::WARM;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -958,223 +852,70 @@ mod tests {
         }
     }
 
-    /// A blend of `low` and `high` with the timings the three old effects shared.
     fn blending(follow: Follow, low: Color, high: Color) -> Blend {
-        Blend { follow, low, high, width: 1.0, slow: 80.0, fast: 120.0, smoothing: PAN_SMOOTHING, release: 2.0 }
+        Blend { follow, low, high, smoothing: 0.0, release: 2.0 }
     }
 
     #[test]
-    fn blend_colours_by_how_fast_the_beats_come() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        let tempo = Blend { smoothing: 0.0, release: 3.0, ..blending(Follow::Tempo, TEMPO_SLOW, TEMPO_FAST) };
-        let mut effect = music_blend(source.clone(), tempo, 0.0, 0.5).unwrap();
-        set(&now, 10.0);
-        source.publish(loud, 10.0);
-        effect(0.0); // the first beat gives no interval yet
-        set(&now, 10.5);
-        source.publish(loud, 10.0);
-        assert_eq!(effect(0.5), Color::rgb(0, 160, 255)); // 120 bpm is the fast end
-        set(&now, 10.7);
-        source.publish(loud, 10.0); // 0.2 s apart is no tempo
-        assert_eq!(effect(0.7), Color::rgb(0, 160, 255));
-        set(&now, 12.5);
-        source.publish(loud, 10.0); // neither is 2 s
-        assert_eq!(effect(2.5), Color::rgb(0, 160, 255));
-        set(&now, 30.0);
-        assert_eq!(effect(20.0), Color::rgb(0, 160, 255)); // without beats the estimate holds
-
-        let mut slow = music_blend(source.clone(), tempo, 0.0, 0.5).unwrap();
-        set(&now, 40.0);
-        source.publish(loud, 10.0);
-        slow(0.0);
-        set(&now, 41.0);
-        source.publish(loud, 10.0);
-        assert_eq!(slow(1.0), Color::rgb(255, 60, 0)); // 60 bpm is below slow
-    }
-
-    #[test]
-    fn blend_reads_beats_that_arrive_between_two_frames() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        let tempo = Blend { smoothing: 0.0, release: 3.0, ..blending(Follow::Tempo, TEMPO_SLOW, TEMPO_FAST) };
-        let mut effect = music_blend(source.clone(), tempo, 0.0, 0.5).unwrap();
-        set(&now, 10.0);
-        source.publish(loud, 10.0);
-        effect(0.0);
-        set(&now, 10.5);
-        source.publish(loud, 10.0);
-        set(&now, 11.0);
-        source.publish(loud, 10.0); // two beats before the next frame, 0.5 s apart
-        assert_eq!(effect(1.0), Color::rgb(0, 160, 255));
-    }
-
-    #[test]
-    fn blend_ignores_beats_from_before_it_started() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        set(&now, 10.0);
-        source.publish(loud, 10.0); // beat before the effect exists
-        let tempo = Blend { smoothing: 0.0, release: 3.0, ..blending(Follow::Tempo, TEMPO_SLOW, TEMPO_FAST) };
-        let mut effect = music_blend(source.clone(), tempo, 0.0, 0.5).unwrap();
-        effect(0.0); // the first frame sees no beat change yet
-        set(&now, 10.5);
-        source.publish(loud, 10.0); // the first change only sets previous, there is no interval
-        assert_ne!(effect(0.5), Color::rgb(0, 160, 255));
-        set(&now, 11.0);
-        source.publish(loud, 10.0); // now there are two beats to measure between
-        assert_eq!(effect(1.0), Color::rgb(0, 160, 255)); // 120 bpm is the fast end
+    fn range_fits_itself_to_the_music() {
+        let mut range = Range::new(0.15, 0.7, 0.2);
+        assert_eq!(range.place(0.0, 0.05), 0.0); // silence
+                                                 // a song that only moves between 0.6 and 0.9 still uses all of it
+        let mut placed = vec![];
+        for frame in 0..2400 {
+            let value = if (frame / 40) % 2 == 0 { 0.6 } else { 0.9 };
+            placed.push(range.place(value, 0.05));
+        }
+        assert!(placed[2320] < 0.1 && placed[2360] > 0.9, "{} {}", placed[2320], placed[2360]);
+        for _ in 0..4000 {
+            range.place(0.6, 0.05);
+        }
+        assert!((range.place(0.6, 0.05) - 0.5).abs() < 0.01); // steady: the middle
+        assert!(range.place(0.61, 0.05) < 0.6); // and noise stays small
     }
 
     #[test]
     fn blend_follows_where_the_weight_lies() {
         let (clock, _) = manual_clock();
         let source = AudioSource::new(clock);
-        let mut effect = music_blend(source.clone(), blending(Follow::Brightness, RED, BLUE), 0.0, 0.5).unwrap();
+        let mut effect = music_blend(source.clone(), blending(Follow::Brightness, RED, BLUE), 0.0).unwrap();
         assert_eq!(effect(0.0), OFF); // silent: dark, and no division by zero
         source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(1.0), Color::rgb(255, 0, 0));
+        assert_eq!(effect(1.0), RED);
         source.publish(Levels { treble: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(1.05), Color::rgb(255, 0, 100));
+        assert_eq!(effect(1.05), BLUE);
         source.publish(Levels::default(), 0.0);
-        assert_eq!(effect(2.0), OFF); // silence: step 0.95 makes faded 0, position untouched
+        assert_eq!(effect(1.35), Color::rgb(0, 0, 64)); // silence: fallen to 0.4, the colour stays
+        assert_eq!(effect(3.0), OFF);
+        let smooth = Blend { smoothing: 0.5, ..blending(Follow::Brightness, RED, BLUE) };
+        let mut effect = music_blend(source.clone(), smooth, 0.0).unwrap();
+        source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
+        assert_eq!(effect(0.0), RED); // out of the dark it starts where the sound is
         source.publish(Levels { treble: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(2.05), Color::rgb(0, 0, 255)); // out of the dark, position jumps to target 1.0 at once
-        source.publish(Levels::default(), 0.0);
-        assert_eq!(effect(2.35), Color::rgb(0, 0, 64)); // silence: faded = 0.4, position stays 1.0
+        let turning = effect(0.1);
+        assert!(turning.r == 255 && turning.b > 0, "{turning:?}");
     }
 
     #[test]
     fn blend_follows_the_balance_between_the_sides() {
         let (clock, _) = manual_clock();
         let source = AudioSource::new(clock);
-        let wide = Blend { width: 2.0, ..blending(Follow::Balance, BLUE, RED) };
-        let mut effect = music_blend(source.clone(), wide, 0.0, 0.5).unwrap();
-        assert_eq!(effect(0.0), OFF);
-        source.publish(Levels { bass: 1.0, balance: -0.5, ..Levels::default() }, 0.0);
-        assert_eq!(effect(1.0), BLUE); // hard left, stretched to the end
-        source.publish(Levels { bass: 1.0, balance: 0.5, ..Levels::default() }, 0.0);
-        assert_eq!(effect(2.0), RED); // and hard right
+        let mut effect = music_blend(source.clone(), blending(Follow::Balance, BLUE, RED), 0.0).unwrap();
+        source.publish(Levels { bass: 1.0, balance: -0.2, ..Levels::default() }, 0.0);
+        assert_eq!(effect(1.0), BLUE); // the furthest left it has been
+        source.publish(Levels { bass: 1.0, balance: 0.2, ..Levels::default() }, 0.0);
+        assert_eq!(effect(2.0), RED);
     }
 
     #[test]
-    fn blend_is_dark_in_silence_and_refuses_what_does_not_fit() {
+    fn blend_refuses_what_does_not_fit() {
         let (clock, _) = manual_clock();
         let source = AudioSource::new(clock);
-        let good = blending(Follow::Tempo, TEMPO_SLOW, TEMPO_FAST);
-        let mut effect = music_blend(source.clone(), good, 0.0, 0.5).unwrap();
-        assert_eq!(effect(0.0), OFF);
-        for (blend, delay, sensitivity) in [
-            (Blend { width: 0.0, ..good }, 0.0, 0.5),
-            (Blend { slow: 120.0, fast: 120.0, ..good }, 0.0, 0.5),
-            (Blend { slow: 160.0, fast: 80.0, ..good }, 0.0, 0.5),
-            (Blend { smoothing: -1.0, ..good }, 0.0, 0.5),
-            (Blend { release: 0.0, ..good }, 0.0, 0.5),
-            (good, 5.0, 0.5),
-            (good, 0.0, 2.0),
-        ] {
-            assert!(music_blend(source.clone(), blend, delay, sensitivity).is_err());
-        }
-    }
-
-    fn advance(effect: &mut Effect, t: &mut f64, seconds: f64) -> Color {
-        let mut frame = OFF;
-        for _ in 0..(seconds / 0.05).round() as usize {
-            *t += 0.05;
-            frame = effect(*t);
-        }
-        frame
-    }
-
-    #[test]
-    fn drop_flashes_when_the_music_comes_back_after_a_lull() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        let green = Color::rgb(0, 255, 0);
-        let mut effect = music_drop(source.clone(), green, 0.4, 3.0, 0.0, 0.5).unwrap();
-        let mut t = 0.0;
-        source.publish(loud, 0.0);
-        advance(&mut effect, &mut t, 20.0); // steady loud music
-        set(&now, t);
-        source.publish(loud, 10.0); // a beat
-        t += 0.05;
-        assert!(effect(t).g < 255); // no drop in steady music
-        set(&now, t);
-        source.publish(Levels::default(), 0.0);
-        let quiet = advance(&mut effect, &mut t, 8.0);
-        assert!(0 < quiet.g && quiet.g < 100); // a dim glow in the lull
-        t += 0.05;
-        set(&now, t);
-        source.publish(loud, 10.0);
-        let began = t;
-        assert_eq!(effect(t), green); // the drop: flash on
-        assert_eq!(effect(began + 0.07), OFF); // and off, at 8 Hz
-        assert!(effect(began + 0.5).g < 255);
-    }
-
-    #[test]
-    fn drop_ignores_music_that_comes_back_gently() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        let mut effect = music_drop(source.clone(), Color::rgb(0, 255, 0), 0.4, 3.0, 0.0, 0.5).unwrap();
-        let mut t = 0.0;
-        source.publish(loud, 0.0);
-        advance(&mut effect, &mut t, 20.0);
-        source.publish(Levels::default(), 0.0);
-        advance(&mut effect, &mut t, 8.0); // a lull
-        source.publish(Levels { bass: 0.3, ..Levels::default() }, 0.0);
-        advance(&mut effect, &mut t, 45.0); // back, but quietly: the lull is forgotten after 30 s
-        t += 0.05;
-        set(&now, t);
-        source.publish(loud, 10.0);
-        assert!(effect(t).g < 255); // an ordinary beat much later is not a drop
-    }
-
-    #[test]
-    fn drop_still_flashes_after_a_build_up() {
-        let (clock, now) = manual_clock();
-        let source = AudioSource::new(clock);
-        let loud = Levels { bass: 1.0, ..Levels::default() };
-        let green = Color::rgb(0, 255, 0);
-        let mut effect = music_drop(source.clone(), green, 0.4, 3.0, 0.0, 0.5).unwrap();
-        let mut t = 0.0;
-        source.publish(loud, 0.0);
-        advance(&mut effect, &mut t, 20.0);
-        source.publish(Levels::default(), 0.0);
-        advance(&mut effect, &mut t, 8.0); // a lull
-        source.publish(Levels { bass: 0.5, ..Levels::default() }, 0.0);
-        advance(&mut effect, &mut t, 12.0); // building back up, no beats
-        t += 0.05;
-        set(&now, t);
-        source.publish(loud, 10.0);
-        assert_eq!(effect(t), green); // the lull is still remembered: this is the drop
-    }
-
-    #[test]
-    fn drop_goes_dark_in_long_silence() {
-        let (clock, _) = manual_clock();
-        let source = AudioSource::new(clock);
-        let mut effect = music_drop(source.clone(), Color::rgb(0, 255, 0), 0.4, 3.0, 0.0, 0.5).unwrap();
-        let mut t = 0.0;
-        source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
-        advance(&mut effect, &mut t, 20.0);
-        source.publish(Levels::default(), 0.0);
-        assert_eq!(advance(&mut effect, &mut t, 120.0), OFF);
-    }
-
-    #[test]
-    fn drop_refuses_what_does_not_fit() {
-        let (clock, _) = manual_clock();
-        let source = AudioSource::new(clock);
-        for (flash, build, delay, sensitivity) in
-            [(0.0, 3.0, 0.0, 0.5), (0.4, 0.0, 0.0, 0.5), (0.4, 3.0, 5.0, 0.5), (0.4, 3.0, 0.0, 2.0)]
+        let good = blending(Follow::Brightness, RED, BLUE);
+        for (blend, delay) in
+            [(Blend { smoothing: -1.0, ..good }, 0.0), (Blend { release: 0.0, ..good }, 0.0), (good, 5.0)]
         {
-            assert!(music_drop(source.clone(), WHITE, flash, build, delay, sensitivity).is_err());
+            assert!(music_blend(source.clone(), blend, delay).is_err());
         }
     }
 
@@ -1213,16 +954,16 @@ mod tests {
         let mut bands = music_bands(source.clone(), dark, BLUE, 3.0, 0.0).unwrap();
         let mut spectrum = music_spectrum(source.clone(), 3.0, 0.0).unwrap();
         let blend = blending(Follow::Balance, dark, dark);
-        let mut blend = music_blend(source.clone(), blend, 0.0, 0.5).unwrap();
+        let mut blend = music_blend(source.clone(), blend, 0.0).unwrap();
         source.publish(Levels { bass: LOUD, ..Levels::default() }, 0.0);
         let green = Color::rgb(0, 255, 65);
         for effect in [&mut volume, &mut energy, &mut bands, &mut blend] {
             assert_eq!(effect(0.0), green);
         }
         assert_eq!(spectrum(0.0), RED);
-        let mut mixed = music_blend(source.clone(), blending(Follow::Balance, RED, BLUE), 0.0, 0.5).unwrap();
+        let mut mixed = music_blend(source.clone(), blending(Follow::Balance, RED, BLUE), 0.0).unwrap();
         assert_eq!(mixed(0.0), Color::rgb(255, 0, 255)); // halfway is no dimmer than the ends
-        let mut fading = music_blend(source.clone(), blending(Follow::Balance, RED, OFF), 0.0, 0.5).unwrap();
+        let mut fading = music_blend(source.clone(), blending(Follow::Balance, RED, OFF), 0.0).unwrap();
         assert_eq!(fading(0.0), Color::rgb(128, 0, 0)); // unless an end is black
 
         // half as loud is a quarter as bright: the contrast is still there
@@ -1261,7 +1002,8 @@ mod tests {
         let mut effect = music_energy(source.clone(), &[BLUE, RED], 2.0, 0.0, 0.0).unwrap();
         assert_eq!(effect(0.0), OFF);
         source.publish(Levels { mid: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(0.05), BLUE); // loud just now, calm until now
+        let first = effect(0.05);
+        assert!(first.b == 255 && first.r < 20, "{first:?}"); // loud just now, calm until now
         let later = effect(1.0);
         assert!(later.r > 100 && later.b > 30, "{later:?}"); // on its way
         assert_eq!(effect(30.0), RED);
@@ -1280,10 +1022,10 @@ mod tests {
         assert_eq!(effect(0.0), Color::rgb(51, 0, 0)); // silent: the floor, at the start of the wheel
         source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
         let soon = effect(0.1).r;
-        assert!((60..=80).contains(&soon), "{soon}"); // a loud moment does not flash
+        assert!((51..=80).contains(&soon), "{soon}"); // a loud moment does not flash
         assert!(effect(10.0).r.max(effect(10.0).g) >= 250);
         source.publish(Levels::default(), 0.0);
-        let sinking = effect(10.5);
+        let sinking = effect(10.1);
         assert!(sinking.r.max(sinking.g) > 150, "{sinking:?}"); // nor does it drop at once
         for (period, saturation, floor, smoothing) in
             [(0.0, 1.0, 0.2, 1.0), (60.0, 2.0, 0.2, 1.0), (60.0, 1.0, 2.0, 1.0), (60.0, 1.0, 0.2, -1.0)]

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
 
-use crate::audio::{self, AudioSource, Follow, DEFAULT_SENSITIVITY, FOLLOWS, MAX_DELAY, PAN_SMOOTHING};
+use crate::audio::{self, AudioSource, Follow, DEFAULT_SENSITIVITY, FOLLOWS, MAX_DELAY};
 use crate::color::{parse_color, Color, BLUE, GREEN, RED, WHITE};
 use crate::effects::{self, Effect, EASINGS, MAX_STEPS, MORNING, WARM};
 use crate::error::{invalid, Result};
@@ -103,13 +103,9 @@ fn range(key: &str) -> (f64, f64, f64) {
         "hold" | "fade_in" => (0.0, 30.0, 0.5),
         "delay" => (0.0, MAX_DELAY, 0.01),
         "release" => (0.5, 10.0, 0.5),
-        "width" => (1.0, 10.0, 0.5),
         "smoothing" => (0.0, 2.0, 0.05),
         "speed" => (0.1, 5.0, 0.1),
         "step" => (1.0, 180.0, 1.0),
-        "slow" | "fast" => (40.0, 240.0, 1.0),
-        "flash" => (0.1, 2.0, 0.05),
-        "build" => (0.5, 10.0, 0.5),
         "glow" | "power" => (0.0, 1.0, 0.01),
         _ => (0.0, 1.0, 0.01),
     }
@@ -366,21 +362,17 @@ pub static CATALOG: &[EffectInfo] = &[
     },
     EffectInfo {
         name: "blend",
-        summary: "two colours, blended by where the sound sits, how bright it is or how fast it runs",
+        summary: "two colours, blended by whether the sound is bassy or bright, or by where it sits",
         needs: Some(Needs::Audio),
         also: None,
         defaults: || {
             vec![
-                ("follow", Param::choice(&FOLLOWS, "balance")),
-                ("low", Param::Color(Some(audio::STEREO_LEFT))),
-                ("high", Param::Color(Some(audio::STEREO_RIGHT))),
-                ("width", Param::Number(4.0)),
-                ("slow", Param::Number(80.0)),
-                ("fast", Param::Number(160.0)),
-                ("smoothing", Param::Number(PAN_SMOOTHING)),
+                ("follow", Param::choice(&FOLLOWS, "brightness")),
+                ("low", Param::Color(Some(RED))),
+                ("high", Param::Color(Some(BLUE))),
+                ("smoothing", Param::Number(0.15)),
                 ("release", Param::Number(3.0)),
                 ("delay", Param::Number(0.0)),
-                ("sensitivity", Param::Number(DEFAULT_SENSITIVITY)),
             ]
         },
         build: |p, s| {
@@ -391,41 +383,12 @@ pub static CATALOG: &[EffectInfo] = &[
                 follow,
                 low: colour(p, "low"),
                 high: colour(p, "high"),
-                width: n(p, "width"),
-                slow: n(p, "slow"),
-                fast: n(p, "fast"),
                 smoothing: n(p, "smoothing"),
                 release: n(p, "release"),
             };
-            audio::music_blend(audio(s, "blend")?, blend, n(p, "delay"), n(p, "sensitivity"))
+            audio::music_blend(audio(s, "blend")?, blend, n(p, "delay"))
         },
         ranges: &[("smoothing", (0.0, 5.0, 0.05))],
-    },
-    EffectInfo {
-        name: "drop",
-        summary: "opens up as the music builds, flashes when it drops back in",
-        needs: Some(Needs::Audio),
-        also: None,
-        defaults: || {
-            vec![
-                ("color", Param::Color(Some(WHITE))),
-                ("flash", Param::Number(0.4)),
-                ("build", Param::Number(3.0)),
-                ("delay", Param::Number(0.0)),
-                ("sensitivity", Param::Number(DEFAULT_SENSITIVITY)),
-            ]
-        },
-        build: |p, s| {
-            audio::music_drop(
-                audio(s, "drop")?,
-                colour(p, "color"),
-                n(p, "flash"),
-                n(p, "build"),
-                n(p, "delay"),
-                n(p, "sensitivity"),
-            )
-        },
-        ranges: &[],
     },
     EffectInfo {
         name: "ambient",
@@ -623,7 +586,7 @@ pub static CATALOG: &[EffectInfo] = &[
     },
 ];
 
-/// A name that was its own effect once and is now a setting of another.
+/// What an earlier version called an effect or its parameters.
 ///
 /// It still runs, so a saved effect and an old script keep working, but [`describe`]
 /// lists only what it became.
@@ -632,45 +595,46 @@ struct Alias {
     now: &'static str,
     /// What the old name stands for, under anything the caller gives.
     preset: fn() -> Vec<(&'static str, Param)>,
+    /// Parameters that are gone, or only the one value of them; they are passed over.
+    gone: &'static [(&'static str, Option<&'static str>)],
 }
 
+/// What `blend` once took to fit itself to the music, which it now does by itself.
+const BLEND_GONE: &[(&str, Option<&str>)] =
+    &[("width", None), ("slow", None), ("fast", None), ("sensitivity", None), ("follow", Some("tempo"))];
+
 static ALIASES: &[Alias] = &[
-    Alias { old: "beathue", now: "music", preset: || vec![("floor", Param::Number(0.1))] },
+    Alias { old: "beathue", now: "music", preset: || vec![("floor", Param::Number(0.1))], gone: &[] },
+    Alias { old: "blend", now: "blend", preset: Vec::new, gone: BLEND_GONE },
+    Alias { old: "centroid", now: "blend", preset: Vec::new, gone: BLEND_GONE },
     Alias {
         old: "stereo",
         now: "blend",
         preset: || {
             vec![
                 ("follow", Param::choice(&FOLLOWS, "balance")),
-                ("low", Param::Color(Some(audio::STEREO_LEFT))),
-                ("high", Param::Color(Some(audio::STEREO_RIGHT))),
-                ("width", Param::Number(4.0)),
+                ("low", Param::Color(Some(BLUE))),
+                ("high", Param::Color(Some(RED))),
             ]
         },
-    },
-    Alias {
-        old: "centroid",
-        now: "blend",
-        preset: || {
-            vec![
-                ("follow", Param::choice(&FOLLOWS, "brightness")),
-                ("low", Param::Color(Some(RED))),
-                ("high", Param::Color(Some(BLUE))),
-                ("width", Param::Number(2.0)),
-            ]
-        },
+        gone: BLEND_GONE,
     },
     Alias {
         old: "tempo",
         now: "blend",
         preset: || {
             vec![
-                ("follow", Param::choice(&FOLLOWS, "tempo")),
-                ("low", Param::Color(Some(audio::TEMPO_SLOW))),
-                ("high", Param::Color(Some(audio::TEMPO_FAST))),
-                ("smoothing", Param::Number(2.0)),
+                ("low", Param::Color(Some(Color::rgb(255, 60, 0)))),
+                ("high", Param::Color(Some(Color::rgb(0, 160, 255)))),
             ]
         },
+        gone: BLEND_GONE,
+    },
+    Alias {
+        old: "drop",
+        now: "energy",
+        preset: Vec::new,
+        gone: &[("color", None), ("flash", None), ("build", None), ("sensitivity", None)],
     },
 ];
 
@@ -687,9 +651,13 @@ pub fn canonical(name: &str, params: &Map<String, Value>) -> (String, Map<String
     let Some(alias) = ALIASES.iter().find(|alias| alias.old == name) else {
         return (name.to_string(), params.clone());
     };
+    let gone = |key: &str, given: &Value| {
+        alias.gone.iter().any(|(name, value)| *name == key && value.is_none_or(|value| given == value))
+    };
     let mut merged: Map<String, Value> =
         (alias.preset)().iter().map(|(key, value)| (key.to_string(), value.to_json())).collect();
-    merged.extend(params.iter().map(|(key, value)| (key.clone(), value.clone())));
+    let kept = params.iter().filter(|(key, value)| !gone(key, value));
+    merged.extend(kept.map(|(key, value)| (key.clone(), value.clone())));
     (alias.now.to_string(), merged)
 }
 
@@ -770,10 +738,8 @@ pub fn resolve(name: &str, params: Option<&Map<String, Value>>) -> Result<Resolv
     let info = lookup(name).ok_or_else(|| invalid(format!("unknown effect {name:?}; available: {}", names())))?;
     let defaults = (info.defaults)();
     let mut resolved: Resolved = defaults.iter().map(|(key, value)| (key.to_string(), value.clone())).collect();
-    if let Some(alias) = ALIASES.iter().find(|alias| alias.old == name) {
-        resolved.extend((alias.preset)().into_iter().map(|(key, value)| (key.to_string(), value)));
-    }
-    for (key, value) in params.into_iter().flatten() {
+    let (_, params) = canonical(name, params.unwrap_or(&Map::new()));
+    for (key, value) in &params {
         let Some((_, default)) = defaults.iter().find(|(known, _)| known == key) else {
             let takes = defaults.iter().map(|(key, _)| *key).collect::<Vec<_>>().join(", ");
             return Err(invalid(format!("effect {name:?} has no parameter {key:?}; it takes: {takes}")));
@@ -792,12 +758,8 @@ pub fn create(name: &str, params: Option<&Map<String, Value>>, sources: &Sources
 
 /// Parameters a front end can leave out of its controls: they only apply for some values
 /// of a choice. The effect, the parameter, the choice that decides, and the values it applies for.
-static ONLY_WHEN: &[(&str, &str, &str, &[&str])] = &[
-    ("blend", "width", "follow", &["balance", "brightness"]),
-    ("blend", "slow", "follow", &["tempo"]),
-    ("blend", "fast", "follow", &["tempo"]),
-    ("blend", "sensitivity", "follow", &["tempo"]),
-];
+/// None does at the moment.
+static ONLY_WHEN: &[(&str, &str, &str, &[&str])] = &[];
 
 fn schema(info: &EffectInfo, key: &str, default: &Param) -> Value {
     let mut described = match default {
@@ -878,7 +840,9 @@ mod tests {
     #[test]
     fn an_old_name_still_runs_what_it_became() {
         let sources = Sources { audio: Some(AudioSource::new(audio::monotonic())), screen: None };
-        for (old, now) in [("beathue", "music"), ("stereo", "blend"), ("centroid", "blend"), ("tempo", "blend")] {
+        for (old, now) in
+            [("beathue", "music"), ("stereo", "blend"), ("centroid", "blend"), ("tempo", "blend"), ("drop", "energy")]
+        {
             assert_eq!(lookup(old).unwrap().name, now, "{old}");
             assert!(create(old, None, &sources).is_ok(), "{old}");
         }
@@ -886,21 +850,29 @@ mod tests {
         let resolved = resolve("beathue", Some(&params(json!({"step": 90})))).unwrap();
         assert_eq!((&resolved["step"], &resolved["floor"]), (&Param::Number(90.0), &Param::Number(0.1)));
         let resolved = resolve("tempo", Some(&params(json!({"smoothing": 0.85})))).unwrap();
-        assert_eq!(resolved["follow"], Param::choice(&FOLLOWS, "tempo"));
+        assert_eq!(resolved["follow"], Param::choice(&FOLLOWS, "brightness"));
         assert_eq!(resolved["smoothing"], Param::Number(0.85));
-        assert_eq!(resolved["low"], Param::Color(Some(audio::TEMPO_SLOW)));
+        assert_eq!(resolved["low"], Param::Color(Some(Color::rgb(255, 60, 0))));
         assert!(resolve("blend", Some(&params(json!({"follow": "mood"})))).is_err());
+        // parameters that are gone are passed over, others are still refused
+        let resolved = resolve("drop", Some(&params(json!({"color": "#ffffff", "build": 2, "delay": 0.3})))).unwrap();
+        assert_eq!(resolved["delay"], Param::Number(0.3));
+        assert!(resolve("drop", Some(&params(json!({"colour": "#ffffff"})))).is_err());
+        let old = params(json!({"follow": "tempo", "width": 4, "slow": 80, "fast": 160, "low": "#00ff00"}));
+        let resolved = resolve("blend", Some(&old)).unwrap();
+        assert_eq!(resolved["follow"], Param::choice(&FOLLOWS, "brightness"));
+        assert_eq!(resolved["low"], Param::Color(Some(GREEN)));
     }
 
     #[test]
     fn canonical_hands_on_the_name_and_what_it_stood_for() {
-        let given = params(json!({"smoothing": 0.85}));
-        let (name, carried) = canonical("tempo", &given);
+        let given = params(json!({"smoothing": 0.85, "low": "#00ff00"}));
+        let (name, carried) = canonical("stereo", &given);
         assert_eq!(name, "blend");
-        assert_eq!(carried["follow"], "tempo");
-        assert_eq!(carried["smoothing"], 0.85); // the caller's, not the preset's 2.0
-        assert_eq!(carried["high"], audio::TEMPO_FAST.to_hex());
-        // a name the catalog lists is handed back untouched
+        assert_eq!(carried["follow"], "balance");
+        assert_eq!(carried["smoothing"], 0.85);
+        assert_eq!((&carried["low"], &carried["high"]), (&json!("#00ff00"), &json!("#ff0000"))); // the caller's wins
+                                                                                                 // a name the catalog lists is handed back untouched
         assert_eq!(canonical("blend", &given), ("blend".to_string(), given));
     }
 
@@ -939,7 +911,7 @@ mod tests {
     fn describe_is_plain_data_covering_every_effect() {
         let described = describe();
         let all = described.as_array().unwrap();
-        assert_eq!(all.len(), 25);
+        assert_eq!(all.len(), 24);
         let names: Vec<&str> = all.iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
@@ -960,7 +932,6 @@ mod tests {
                 "spectrum",
                 "volume",
                 "blend",
-                "drop",
                 "ambient",
                 "bands",
                 "energy",
@@ -977,14 +948,8 @@ mod tests {
         assert_eq!(of("sunrise")["schema"]["minutes"]["max"], 60.0);
         assert_eq!(of("energy")["schema"]["colors"], json!({"type": "colors"}));
         assert_eq!((&of("energy")["needs"], &of("screencut")["needs"]), (&json!("audio"), &json!("screen")));
-        assert_eq!(of("screencut")["schema"]["flash"]["max"], 1.0); // not the seconds that drop's flash lasts
+        assert_eq!(of("screencut")["schema"]["flash"]["max"], 1.0);
         assert_eq!(of("screenhue")["schema"]["saturation"]["max"], 1.0);
-        let range = |key: &str| all.iter().find_map(|e| e["schema"].get(key)).unwrap().clone();
-        let bpm = json!({"type": "number", "min": 40.0, "max": 240.0, "step": 1.0, "when": {"follow": ["tempo"]}});
-        assert_eq!(range("slow"), bpm);
-        assert_eq!(range("fast"), bpm);
-        assert_eq!(range("flash"), json!({"type": "number", "min": 0.1, "max": 2.0, "step": 0.05}));
-        assert_eq!(range("build"), json!({"type": "number", "min": 0.5, "max": 10.0, "step": 0.5}));
         let music = all.iter().find(|e| e["name"] == "music").unwrap();
         assert_eq!(music["needs"], "audio");
         assert_eq!(music["params"]["color"], Value::Null);
@@ -994,14 +959,10 @@ mod tests {
         assert_eq!(music["params"]["floor"], 0.0); // dark between beats, as it always was
         assert!(!all.iter().any(|e| e["name"] == "beathue")); // it became a setting of music
         let blend = of("blend");
-        assert_eq!(blend["schema"]["follow"], json!({"type": "choice", "options": ["balance", "brightness", "tempo"]}));
-        assert_eq!(blend["params"]["follow"], "balance"); // what stereo was
-                                                          // what only applies to one of them says so, so a front end can leave it out
-        assert_eq!(blend["schema"]["width"]["when"], json!({"follow": ["balance", "brightness"]}));
-        assert_eq!(blend["schema"]["sensitivity"]["when"], json!({"follow": ["tempo"]}));
-        assert_eq!(blend["schema"]["release"].get("when"), None); // this one always applies
-        for gone in ["stereo", "tempo", "centroid"] {
-            assert!(!all.iter().any(|e| e["name"] == gone), "{gone}"); // they became settings of blend
+        assert_eq!(blend["schema"]["follow"], json!({"type": "choice", "options": ["brightness", "balance"]}));
+        assert_eq!(blend["params"]["follow"], "brightness");
+        for gone in ["stereo", "tempo", "centroid", "drop"] {
+            assert!(!all.iter().any(|e| e["name"] == gone), "{gone}");
         }
         let screen = all.iter().find(|e| e["name"] == "screen").unwrap();
         assert_eq!(screen["schema"]["saturation"]["max"], 3.0);

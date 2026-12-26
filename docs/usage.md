@@ -315,8 +315,7 @@ A screen agent sends `{"cmd": "screen", "color": "#rrggbb"}` whenever the colour
 | `music` | Flash on the beat, a new colour on each one unless you pick one | `color`, `decay`, `floor`, `step`, `saturation`, `delay`, `sensitivity` |
 | `spectrum` | Bass, mids and treble as red, green and blue | `release`, `delay` |
 | `volume` | One colour, as bright as the sound is loud | `color`, `release`, `floor`, `delay` |
-| `blend` | Two colours, blended by one measurement of the sound | `follow`, `low`, `high`, `width`, `slow`, `fast`, `smoothing`, `release`, `delay`, `sensitivity` |
-| `drop` | Open up as the music builds, flash when it comes back in | `color`, `flash`, `build`, `delay`, `sensitivity` |
+| `blend` | Two colours, blended by one measurement of the sound | `follow`, `low`, `high`, `smoothing`, `release`, `delay` |
 | `ambient` | A calm colour that breathes, an accent on the beats | `base`, `accent`, `period`, `decay`, `delay`, `sensitivity` |
 | `bands` | The bass in one colour, the treble in another | `low`, `high`, `release`, `delay` |
 | `energy` | The colour by how intense the music has been | `colors`, `smoothing`, `floor`, `delay` |
@@ -359,7 +358,7 @@ chsmartbulb effect sunrise -s minutes=30
 
 ### Sound-reactive effects
 
-`music`, `spectrum`, `volume`, `blend`, `drop`, `ambient`, `bands`, `energy`
+`music`, `spectrum`, `volume`, `blend`, `ambient`, `bands`, `energy`
 and `chill` analyse the audio on the computer, taken from the monitor of the default output. It does not matter
 where the sound plays: laptop speakers, headphones, another Bluetooth device or the bulb itself.
 On Linux the capture needs the `parec` tool that comes with PulseAudio and PipeWire.
@@ -384,38 +383,24 @@ The never-dark version used to be an effect of its own called `beathue`. The nam
 `volume` ignores beats and follows the loudness in a single colour; `floor` keeps some light in
 the quiet parts.
 
-`blend` moves between `low` and `high` by one measurement of the sound, which `follow` picks.
-Brightness follows the loudness in all three, `release` is how fast it falls, and `smoothing` is
-how long the colour takes to settle on a new position. Silence says nothing about the position,
-so the last one is kept until a sound comes back.
+`blend` moves between `low` and `high` by one measurement of the sound, which `follow` picks:
+`brightness`, whether its weight lies in the bass or in the treble, or `balance`, where it sits
+between left and right. Brightness follows the loudness, `release` is how fast it falls, and
+`smoothing` is how long the colour takes to settle on a new position. Silence says nothing about
+the position, so the last one is kept until a sound comes back.
 
-- `balance`: where the sound sits between left and right. This was the `stereo` effect.
-- `brightness`: whether the weight of the sound lies in the bass or in the treble. This was
-  `centroid`.
-- `tempo`: how fast the beats come, from the gaps between them. `slow` and `fast` are the bpm
-  shown as `low` and as `high`, and `sensitivity` decides what counts as a beat. It is only as
-  good as the beat detection: music without a clear beat leaves it at the last tempo it heard.
-  This was the `tempo` effect.
-
-`balance` and `brightness` seldom lean far either way, so `width` stretches the measured position;
-raise it if the colour barely moves, lower it if it only ever shows the two ends. `width` does
-nothing for `tempo`, and `slow`, `fast` and `sensitivity` do nothing for the other two; the
-schema says so under `when`, so a front end can leave them out.
+`blend`, `energy` and `chill` fit themselves to the music: their two ends are the lowest and the
+highest of the last fifteen seconds or so, and not fixed limits, so a song that is loud all the
+way through moves the light as well.
 
 ```bash
-chsmartbulb effect blend -s follow=balance -s low=00ffff -s high=ff00ff -s width=6
-chsmartbulb effect blend -s follow=tempo -s slow=70 -s fast=140
+chsmartbulb effect blend -s low=ff6000 -s high=00a0ff
+chsmartbulb effect blend -s follow=balance -s low=00ffff -s high=ff00ff
 ```
 
-`stereo`, `centroid` and `tempo` still run and bring the colours and the width they had, so a
-saved effect and an old script keep working; they are no longer listed, and their own parameter
-names (`stereo`'s `left` and `right`) are now `low` and `high`.
-
-`drop` opens up slowly as the music gets louder and flashes in `color` for `flash` seconds when
-loud music comes back in after a lull, then settles to a glow. It remembers a lull for 30 seconds,
-so a build-up of up to that long still ends in a flash, and it goes dark in long silence. Its
-thresholds were tuned on synthetic signals, so on some music it flashes too often or not at all;
-`sensitivity` changes which beats count.
+Effects that are gone still run as what replaced them, so a saved effect and an old script keep
+working: `centroid`, `stereo` and `tempo` as `blend`, `drop` as `energy`. Parameters that went with
+them are passed over.
 
 `ambient` is a calm `base` colour breathing every `period` seconds, with `accent` flashing on each
 beat. In silence it keeps breathing.
