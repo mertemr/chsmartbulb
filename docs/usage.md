@@ -364,6 +364,10 @@ and `chill` analyse the audio on the computer, taken from the monitor of the def
 where the sound plays: laptop speakers, headphones, another Bluetooth device or the bulb itself.
 On Linux the capture needs the `parec` tool that comes with PulseAudio and PipeWire.
 
+At 100 % brightness ordinary loud music opens the light fully or nearly so, and `brightness` dims
+all of it. A colour given to one of these effects says only which colour: a dark green is shown as
+the same green at full, and black stays dark.
+
 `music` changes hue on every beat unless it is given a colour, turning it by `step` degrees each
 time at `saturation`; `floor` keeps that much of the brightness between beats, where it otherwise
 goes dark. `sensitivity` (0 to 1, default 0.5) sets how easily a rise in the bass counts as a beat:

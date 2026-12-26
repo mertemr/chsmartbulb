@@ -86,6 +86,14 @@ impl Color {
         Self::rgbw(scale(self.r), scale(self.g), scale(self.b), scale(self.w))
     }
 
+    /// The same colour as bright as it goes: the strongest channel at 255, black stays black.
+    pub fn full(&self) -> Self {
+        match self.r.max(self.g).max(self.b).max(self.w) {
+            0 => OFF,
+            top => self.scaled(255.0 / top as f64),
+        }
+    }
+
     /// Move the grey part of the red, green and blue mix to the white channel.
     ///
     /// Equal red, green and blue rarely make a neutral white on an RGBW light;
@@ -191,6 +199,14 @@ mod tests {
         assert_eq!(RED.scaled(0.0), OFF);
         // half to even, like Python
         assert_eq!(Color::rgb(5, 0, 0).scaled(0.5), Color::rgb(2, 0, 0));
+    }
+
+    #[test]
+    fn full_keeps_the_colour() {
+        assert_eq!(Color::rgb(0, 122, 31).full(), Color::rgb(0, 255, 65));
+        assert_eq!(Color::rgbw(0, 0, 51, 102).full(), Color::rgbw(0, 0, 128, 255));
+        assert_eq!(RED.full(), RED);
+        assert_eq!(OFF.full(), OFF);
     }
 
     #[test]

@@ -4,6 +4,9 @@
 //! sound is captured (a phone's playback or microphone, a computer, an agent).
 //! [`AudioSource`] holds what the effects read: the levels and beats, delayed so the
 //! light lines up with an output that plays late, as a Bluetooth speaker does.
+//!
+//! In every effect here the sound and the light's brightness decide how bright it gets;
+//! a colour given to one says only which colour, so a dark one is taken at full.
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -39,6 +42,9 @@ const ONSET_CAP: f64 = 100.0;
 /// Seconds a blended position takes to settle, unless an effect asks for another.
 pub const PAN_SMOOTHING: f64 = 0.15;
 const DARK: f64 = 1.0 / 255.0;
+/// The loudness shown at full brightness. The levels are relative to the recent peak, so
+/// ordinary loud music sits a little below this and only single moments come near 1.
+const LOUD: f64 = 0.8;
 pub const TEMPO_SLOW: Color = Color::rgb(255, 60, 0);
 pub const TEMPO_FAST: Color = Color::rgb(0, 160, 255);
 /// Seconds between beats that count as a tempo: 240 to 40 bpm.
@@ -89,6 +95,22 @@ pub struct Levels {
 impl Levels {
     fn loudness(&self) -> f64 {
         self.bass.max(self.mid).max(self.treble)
+    }
+}
+
+/// How far (0..1) to open the light for a loudness: squared for contrast, so quiet parts stay
+/// dim, and fully open from [`LOUD`] on.
+pub(crate) fn opened(loudness: f64) -> f64 {
+    (loudness / LOUD).powi(2).min(1.0)
+}
+
+/// `mixed` out of `colors`, at full: halfway between two pure colours each LED is at a half,
+/// which would dim the light for no reason in the sound. Black among them is there to dim it.
+fn lifted(mixed: Color, colors: &[Color]) -> Color {
+    if colors.iter().any(Color::is_off) {
+        mixed
+    } else {
+        mixed.full()
     }
 }
 
@@ -395,6 +417,7 @@ pub fn music_beat(
     }
     source.set_delay(delay)?;
     source.set_sensitivity(sensitivity)?;
+    let color = color.map(|color| color.full());
     Ok(Box::new(move |_t| {
         let heard = source.heard();
         let flash = (-decay * (heard.now - heard.last_beat)).exp();
@@ -474,6 +497,7 @@ pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64, sensitivi
     }
     source.set_delay(delay)?;
     source.set_sensitivity(sensitivity)?;
+    let (low, high) = (low.full(), high.full());
     let mut estimate: Option<f64> = None; // seconds between beats
     let mut previous: Option<f64> = None;
     let mut seen = source.heard().beats;
@@ -514,16 +538,16 @@ pub fn music_blend(source: Arc<AudioSource>, blend: Blend, delay: f64, sensitivi
             }
         };
         if let Some(target) = target {
-            if faded * faded < DARK || smoothing <= 0.0 {
+            if opened(faded) < DARK || smoothing <= 0.0 {
                 position = target; // out of the dark a sound starts where it is
             } else {
                 position += (target - position) * (1.0 - (-step / smoothing).exp());
             }
         }
         shown = loudness.max(faded);
-        let level = shown * shown;
+        let level = opened(shown);
         if level >= DARK {
-            low.mix(&high, position).scaled(level)
+            lifted(low.mix(&high, position), &[low, high]).scaled(level)
         } else {
             OFF
         }
@@ -550,6 +574,7 @@ pub fn music_drop(
     }
     source.set_delay(delay)?;
     source.set_sensitivity(sensitivity)?;
+    let color = color.full();
     let mut fast = 0.0f64;
     let mut slow = 0.0f64;
     let mut lull = 0.0f64;
@@ -592,7 +617,8 @@ pub fn music_drop(
         if t - began < flash {
             return if ((t - began) * FLASH_HZ).rem_euclid(1.0) < 0.5 { color } else { OFF };
         }
-        let glow = 0.15 * (slow / LULL_FLOOR).min(1.0) + 0.6 * fast;
+        // stops short of full, which is the flash's
+        let glow = 0.15 * (slow / LULL_FLOOR).min(1.0) + 0.75 * (fast / LOUD).min(1.0);
         if glow >= DARK {
             color.scaled(glow)
         } else {
@@ -621,12 +647,24 @@ pub fn music_ambient(
     }
     source.set_delay(delay)?;
     source.set_sensitivity(sensitivity)?;
+    let (base, accent) = (base.full(), accent.full());
     Ok(Box::new(move |t| {
         let heard = source.heard();
         let swell = 0.5 - 0.5 * (2.0 * PI * t / period).cos();
         let flash = (-decay * (heard.now - heard.last_beat)).exp();
-        base.scaled(0.25 + 0.25 * swell).mix(&accent, flash)
+        base.scaled(0.5 + 0.5 * swell).mix(&accent, flash)
     }))
+}
+
+/// What to multiply the squared levels of `bands` by so that the loudest shows as [`opened`]
+/// says and the others keep their proportion to it.
+fn band_gain(bands: &[f64]) -> f64 {
+    let loudest = bands.iter().copied().fold(0.0, f64::max);
+    if loudest > 0.0 {
+        opened(loudest) / (loudest * loudest)
+    } else {
+        0.0
+    }
 }
 
 /// Bass drives red, mids green and treble blue; `release` is the fall rate per second.
@@ -641,8 +679,9 @@ pub fn music_spectrum(source: Arc<AudioSource>, release: f64, delay: f64) -> Res
         for (shown, target) in shown.iter_mut().zip([levels.bass, levels.mid, levels.treble]) {
             *shown = target.max(*shown - fall);
         }
-        // squared for contrast: quiet bands stay dim
-        let channel = |value: f64| crate::color::round(255.0 * value * value).clamp(0.0, 255.0) as u8;
+        // all three by the same gain, or a loud passage would wash out to white
+        let gain = band_gain(&shown);
+        let channel = |value: f64| crate::color::round(255.0 * gain * value * value).clamp(0.0, 255.0) as u8;
         Color::rgb(channel(shown[0]), channel(shown[1]), channel(shown[2]))
     }))
 }
@@ -653,12 +692,13 @@ pub fn music_volume(source: Arc<AudioSource>, color: Color, release: f64, floor:
     if !(0.0..=1.0).contains(&floor) {
         return Err(invalid("floor must be within 0..1"));
     }
+    let color = color.full();
     let mut shown = 0.0f64;
     let mut last = 0.0;
     Ok(Box::new(move |t| {
         shown = source.heard().levels.loudness().max(shown - release * (t - last).max(0.0));
         last = t;
-        let level = floor + (1.0 - floor) * shown * shown;
+        let level = floor + (1.0 - floor) * opened(shown);
         if level >= DARK {
             color.scaled(level)
         } else {
@@ -675,6 +715,7 @@ pub fn music_bands(source: Arc<AudioSource>, low: Color, high: Color, release: f
     if release <= 0.0 {
         return Err(invalid("release must be positive"));
     }
+    let (low, high) = (low.full(), high.full());
     let mut shown = [0.0f64; 2];
     let mut last = 0.0;
     Ok(Box::new(move |t| {
@@ -682,8 +723,9 @@ pub fn music_bands(source: Arc<AudioSource>, low: Color, high: Color, release: f
         last = t;
         let levels = source.heard().levels;
         shown = [levels.bass.max(shown[0] - fall), levels.treble.max(shown[1] - fall)];
-        let lit = |color: Color, level: f64| if level * level >= DARK { color.scaled(level * level) } else { OFF };
-        let (low, high) = (lit(low, shown[0]), lit(high, shown[1]));
+        let gain = band_gain(&shown);
+        let lit = |color: Color, level: f64| if level >= DARK { color.scaled(level) } else { OFF };
+        let (low, high) = (lit(low, gain * shown[0] * shown[0]), lit(high, gain * shown[1] * shown[1]));
         Color::rgbw(
             low.r.saturating_add(high.r),
             low.g.saturating_add(high.g),
@@ -718,7 +760,7 @@ pub fn music_energy(
     if !(0.0..=1.0).contains(&floor) {
         return Err(invalid("floor must be within 0..1"));
     }
-    let colors = colors.to_vec();
+    let colors: Vec<Color> = colors.iter().map(Color::full).collect();
     let mut energy = 0.0f64;
     let mut shown = 0.0f64;
     let mut last = 0.0;
@@ -728,13 +770,13 @@ pub fn music_energy(
         let loudness = source.heard().levels.loudness();
         energy += (loudness - energy) * (1.0 - (-step / smoothing).exp());
         shown = loudness.max(shown - ENERGY_RELEASE * step);
-        let level = floor + (1.0 - floor) * shown * shown;
+        let level = floor + (1.0 - floor) * opened(shown);
         if level < DARK {
             return OFF;
         }
         // the levels are relative to the recent peak, so their average seldom leaves this span
         let place = (energy - ENERGY_SPAN.0) / (ENERGY_SPAN.1 - ENERGY_SPAN.0);
-        along(&colors, place).scaled(level)
+        lifted(along(&colors, place), &colors).scaled(level)
     }))
 }
 
@@ -778,7 +820,7 @@ pub fn music_chill(
         let loudness = source.heard().levels.loudness();
         let blend = if smoothing > 0.0 { 1.0 - (-step / smoothing).exp() } else { 1.0 };
         shown += (loudness - shown) * blend;
-        let level = floor + (1.0 - floor) * shown;
+        let level = floor + (1.0 - floor) * (shown / LOUD).min(1.0);
         if level < DARK {
             return OFF;
         }
@@ -996,13 +1038,13 @@ mod tests {
         source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
         assert_eq!(effect(1.0), Color::rgb(255, 0, 0));
         source.publish(Levels { treble: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(1.05), Color::rgb(183, 0, 72));
+        assert_eq!(effect(1.05), Color::rgb(255, 0, 100));
         source.publish(Levels::default(), 0.0);
         assert_eq!(effect(2.0), OFF); // silence: step 0.95 makes faded 0, position untouched
         source.publish(Levels { treble: 1.0, ..Levels::default() }, 0.0);
         assert_eq!(effect(2.05), Color::rgb(0, 0, 255)); // out of the dark, position jumps to target 1.0 at once
         source.publish(Levels::default(), 0.0);
-        assert_eq!(effect(2.15), Color::rgb(0, 0, 163)); // silence: faded = 0.8, level 0.64, position stays 1.0
+        assert_eq!(effect(2.35), Color::rgb(0, 0, 64)); // silence: faded = 0.4, position stays 1.0
     }
 
     #[test]
@@ -1140,14 +1182,14 @@ mod tests {
     fn ambient_breathes_and_never_goes_dark() {
         let (clock, now) = manual_clock();
         let source = AudioSource::new(clock);
-        let mut effect = music_ambient(source.clone(), Color::rgb(200, 0, 0), BLUE, 6.0, 5.0, 0.0, 0.5).unwrap();
-        assert_eq!(effect(0.0), Color::rgb(50, 0, 0)); // never beat and silent: 200 * 0.25
-        assert_eq!(effect(3.0), Color::rgb(100, 0, 0)); // half way through the swell
+        let mut effect = music_ambient(source.clone(), Color::rgb(100, 0, 0), BLUE, 6.0, 5.0, 0.0, 0.5).unwrap();
+        assert_eq!(effect(0.0), Color::rgb(128, 0, 0)); // never beat and silent: half of the full red
+        assert_eq!(effect(3.0), RED); // half way through the swell
         set(&now, 10.0);
         source.publish(Levels::default(), 10.0);
         assert_eq!(effect(3.0), BLUE); // a beat shows the accent
         set(&now, 20.0);
-        assert_eq!(effect(3.0), Color::rgb(100, 0, 0)); // and the breathing is back
+        assert_eq!(effect(3.0), RED); // and the breathing is back
     }
 
     #[test]
@@ -1162,6 +1204,42 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_loud_music_opens_the_light_fully() {
+        let (clock, _) = manual_clock();
+        let source = AudioSource::new(clock);
+        let dark = Color::rgb(0, 122, 31); // says only which green
+        let mut volume = music_volume(source.clone(), dark, 3.0, 0.0, 0.0).unwrap();
+        let mut energy = music_energy(source.clone(), &[dark], 4.0, 0.0, 0.0).unwrap();
+        let mut bands = music_bands(source.clone(), dark, BLUE, 3.0, 0.0).unwrap();
+        let mut spectrum = music_spectrum(source.clone(), 3.0, 0.0).unwrap();
+        let blend = blending(Follow::Balance, dark, dark);
+        let mut blend = music_blend(source.clone(), blend, 0.0, 0.5).unwrap();
+        source.publish(Levels { bass: LOUD, ..Levels::default() }, 0.0);
+        let green = Color::rgb(0, 255, 65);
+        for effect in [&mut volume, &mut energy, &mut bands, &mut blend] {
+            assert_eq!(effect(0.0), green);
+        }
+        assert_eq!(spectrum(0.0), RED);
+        let mut mixed = music_blend(source.clone(), blending(Follow::Balance, RED, BLUE), 0.0, 0.5).unwrap();
+        assert_eq!(mixed(0.0), Color::rgb(255, 0, 255)); // halfway is no dimmer than the ends
+        let mut fading = music_blend(source.clone(), blending(Follow::Balance, RED, OFF), 0.0, 0.5).unwrap();
+        assert_eq!(fading(0.0), Color::rgb(128, 0, 0)); // unless an end is black
+
+        // half as loud is a quarter as bright: the contrast is still there
+        source.publish(Levels { bass: LOUD / 2.0, ..Levels::default() }, 0.0);
+        assert_eq!(volume(10.0), green.scaled(0.25));
+    }
+
+    #[test]
+    fn spectrum_keeps_its_hue_in_a_loud_passage() {
+        let (clock, _) = manual_clock();
+        let source = AudioSource::new(clock);
+        let mut effect = music_spectrum(source.clone(), 3.0, 0.0).unwrap();
+        source.publish(Levels { bass: 1.0, mid: 0.8, ..Levels::default() }, 0.0);
+        assert_eq!(effect(0.0), Color::rgb(255, 163, 0)); // the mids are at LOUD too, but not full
+    }
+
+    #[test]
     fn bands_show_the_bass_and_the_treble_in_their_own_colours() {
         let (clock, _) = manual_clock();
         let source = AudioSource::new(clock);
@@ -1170,7 +1248,7 @@ mod tests {
         source.publish(Levels { bass: 1.0, ..Levels::default() }, 0.0);
         assert_eq!(effect(0.1), RED);
         source.publish(Levels { treble: 1.0, mid: 1.0, ..Levels::default() }, 0.0);
-        assert_eq!(effect(0.35), Color::rgb(64, 0, 255)); // the bass has fallen to a half, squared
+        assert_eq!(effect(0.35), Color::rgb(64, 0, 255)); // the bass has fallen to a half, squared, next to a full treble
         source.publish(Levels::default(), 0.0);
         assert_eq!(effect(5.0), OFF);
         assert!(music_bands(source, RED, BLUE, 0.0, 0.0).is_err());
