@@ -48,7 +48,7 @@ pub async fn watch(_on_event: Callback) -> crate::Result<Watcher> {
 #[cfg(target_os = "linux")]
 mod linux {
     use futures::StreamExt;
-    use zbus::zvariant::OwnedObjectPath;
+    use zbus::OwnedObjectPath;
 
     use super::Callback;
     use crate::{Error, Result};
@@ -89,7 +89,7 @@ mod linux {
             Ok(path) => path,
             Err(_) => manager.get_session_by_pid(std::process::id()).await.map_err(failed)?,
         };
-        let session = SessionProxy::builder(&bus).path(path).map_err(failed)?.build().await.map_err(failed)?;
+        let session = SessionProxy::builder(&bus).path(path).build().await.map_err(failed)?;
         let mut sleeping = manager.receive_prepare_for_sleep().await.map_err(failed)?;
         let mut shutting_down = manager.receive_prepare_for_shutdown().await.map_err(failed)?;
         let mut locks = session.receive_lock().await.map_err(failed)?;
