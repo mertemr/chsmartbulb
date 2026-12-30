@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::audio::AudioSource;
+use crate::audio::{opened, AudioSource};
 use crate::color::{rgb_to_hsv, round, Color, OFF};
 use crate::effects::Effect;
 use crate::error::{invalid, Result};
@@ -213,7 +213,7 @@ pub fn screen_sound(
         let total = levels.bass + levels.mid + levels.treble;
         let target = if total > 0.0 { (levels.treble - levels.bass) / total } else { 0.0 };
         lean += (target - lean) * (1.0 - (-step / LEAN_SMOOTHING).exp());
-        let level = floor + (1.0 - floor) * loud * loud; // squared for contrast, as the sound effects do
+        let level = floor + (1.0 - floor) * opened(loud); // as the sound effects do
         if level < DARK {
             return OFF; // scaled() never rounds a lit channel to zero
         }
@@ -334,7 +334,7 @@ mod tests {
         audio.publish(Levels { mid: 1.0, ..Levels::default() }, 0.0);
         assert_eq!(effect(0.2), RED);
         audio.publish(Levels::default(), 0.0);
-        assert_eq!(effect(0.45), Color::rgb(102, 0, 0)); // fallen to 0.5, squared, above the floor
+        assert_eq!(effect(0.45), Color::rgb(131, 0, 0)); // fallen to 0.5: four tenths open, above the floor
         assert_eq!(effect(5.0), Color::rgb(51, 0, 0));
         let mut dark = screen_sound(screen, audio, 0.0, 1.0, 0.0, 0.0, sway(0.0, 0.0)).unwrap();
         assert_eq!(dark(0.1), OFF);

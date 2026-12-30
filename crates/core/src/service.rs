@@ -793,10 +793,14 @@ impl Inner {
         let plan = serde_json::from_str::<Value>(&text)
             .map_err(|error| invalid(error.to_string()))
             .and_then(|data| Plan::from_json(&data))
-            .and_then(|plan| {
-                if let Some(effect) = &plan.effect {
+            .and_then(|mut plan| {
+                if let Some(effect) = &mut plan.effect {
                     let name = effect.get("name").and_then(Value::as_str).unwrap_or_default();
-                    check_effect(name, effect.get("params").and_then(Value::as_object))?;
+                    let params = effect.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
+                    check_effect(name, Some(&params))?;
+                    // saved by an earlier version, it may have another name by now
+                    let (name, params) = catalog::canonical(name, &params);
+                    *effect = json!({"name": name, "params": params});
                 }
                 Ok(plan)
             });

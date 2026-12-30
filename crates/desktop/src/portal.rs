@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
 use ashpd::desktop::{PersistMode, Session};
-use ashpd::enumflags2::BitFlags;
 use chsmartbulb_core::screen::{picture_color, ScreenSource, RATE, SAMPLES};
 use pipewire as pw;
 use pw::spa;
@@ -68,8 +67,8 @@ pub async fn start(source: Arc<ScreenSource>, token_path: Option<PathBuf>) -> Re
     let session = portal.create_session(Default::default()).await.map_err(failed)?;
     let token = remembered(token_path.as_deref());
     let options = SelectSourcesOptions::default()
-        .set_cursor_mode(CursorMode::Hidden)
-        .set_sources(BitFlags::from(SourceType::Monitor))
+        .set_cursor_mode(CursorMode::HIDDEN)
+        .set_sources(SourceType::MONITOR)
         .set_multiple(false)
         .set_persist_mode(PersistMode::ExplicitlyRevoked)
         .set_restore_token(token.as_deref());

@@ -451,9 +451,29 @@ async fn an_old_effect_name_runs_under_the_one_it_became() {
     assert_eq!(ask(&service, tempo).await["ok"], true);
     let effect = service.state()["effect"].clone();
     assert_eq!(effect["name"], "blend");
-    assert_eq!((&effect["params"]["follow"], &effect["params"]["smoothing"]), (&json!("tempo"), &json!(0.85)));
+    assert_eq!((&effect["params"]["follow"], &effect["params"]["smoothing"]), (&Value::Null, &json!(0.85)));
     ask(&service, json!({"cmd": "stop"})).await;
     service.close().await;
+}
+
+#[tokio::test]
+async fn an_effect_saved_by_an_earlier_version_comes_back_as_what_it_became() {
+    let dir = std::env::temp_dir().join(format!("chsmartbulb-old-state-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_path = dir.join("state.json");
+    let params = json!({"color": "#ffffff", "flash": 0.4, "build": 3, "delay": 0.2, "sensitivity": 0.5});
+    let saved = json!({"on": true, "color": "#102030", "brightness": 0.5, "native": null,
+        "effect": {"name": "drop", "params": params}});
+    std::fs::write(&state_path, saved.to_string()).unwrap();
+    let fake = FakeBulb::new();
+    let with_state = Options { state_path: Some(state_path), ..options() };
+    let service = Service::builder(Bulb::new(fake.connector())).options(with_state).build();
+    service.start();
+    until(|| fake.sent() > 0).await;
+    assert_eq!(service.state()["effect"], json!({"name": "energy", "params": {"delay": 0.2}}));
+    assert_eq!(service.state()["brightness"], 0.5);
+    service.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -464,7 +484,7 @@ async fn effects_reply_describes_every_parameter_and_the_native_effects() {
     let names: Vec<&str> = reply["native"]["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
     assert!(names.contains(&"breathing") && !names.contains(&"fixed"));
     assert_eq!(reply["native"]["speed"], json!([0, 15]));
-    assert_eq!(reply["effects"].as_array().unwrap().len(), 25);
+    assert_eq!(reply["effects"].as_array().unwrap().len(), 24);
     service.close().await;
 }
 

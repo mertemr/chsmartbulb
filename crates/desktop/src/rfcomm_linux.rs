@@ -27,6 +27,12 @@ struct SockaddrRc {
     channel: u8,
 }
 
+fn register(fd: OwnedFd, interest: Interest) -> io::Result<AsyncFd<OwnedFd>> {
+    // SAFETY: an `OwnedFd` keeps its one descriptor open until it is dropped, and nothing here
+    // closes it by number or swaps it while the `AsyncFd` holds it.
+    Ok(unsafe { AsyncFd::register_with_interest(fd, interest) }?)
+}
+
 pub struct RfcommConnector {
     address: String,
     bdaddr: [u8; 6],
@@ -75,7 +81,7 @@ impl RfcommConnector {
                 return Err(error);
             }
         }
-        let fd = AsyncFd::with_interest(fd, Interest::WRITABLE)?;
+        let fd = register(fd, Interest::WRITABLE)?;
         tokio::time::timeout(CONNECT_TIMEOUT, fd.writable())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "timed out"))??
@@ -109,7 +115,7 @@ impl Connector for RfcommConnector {
         for attempt in 0..=BUSY_RETRIES {
             match self.attempt().await {
                 Ok(fd) => {
-                    let fd = AsyncFd::with_interest(fd, Interest::READABLE | Interest::WRITABLE)
+                    let fd = register(fd, Interest::READABLE | Interest::WRITABLE)
                         .map_err(|e| Error::ConnectionFailed(e.to_string()))?;
                     return Ok(Arc::new(RfcommLink { fd, open: AtomicBool::new(true) }));
                 }
