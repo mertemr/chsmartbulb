@@ -17,6 +17,25 @@
   const CARD = 'bg-card border-line rounded-2xl border p-4 sm:p-5'
 
   let tab = $state<(typeof TABS)[number]['id']>('colour')
+  let installPrompt = $state<(() => Promise<unknown>) | null>(null)
+
+  $effect(() => {
+    if (APP || matchMedia('(display-mode: standalone)').matches) return
+    const controller = new AbortController()
+    const { signal } = controller
+    window.addEventListener('beforeinstallprompt', (event) => {
+      if (!('prompt' in event) || typeof event.prompt !== 'function') return
+      event.preventDefault()
+      installPrompt = event.prompt.bind(event)
+    }, { signal })
+    window.addEventListener('appinstalled', () => (installPrompt = null), { signal })
+    return () => controller.abort()
+  })
+
+  function install() {
+    void installPrompt?.()
+    installPrompt = null
+  }
 
   const on = $derived(!!app.state?.on)
   const glow = $derived(cssColor(app.state?.color ?? '#000000ff'))
@@ -71,7 +90,12 @@
   <div class="mx-auto max-w-5xl px-4 pt-[max(1rem,env(safe-area-inset-top))] pb-28 lg:pb-10">
     <header class="flex items-center justify-between gap-4 py-2">
       <div class="min-w-0">
-        <h1 class="text-2xl font-semibold tracking-tight">Bulb</h1>
+        <div class="flex flex-wrap items-center gap-x-4">
+          <h1 class="text-2xl font-semibold tracking-tight">Bulb</h1>
+          {#if installPrompt}
+            <button type="button" class="text-accent py-2 text-sm font-medium" onclick={install}>Install app</button>
+          {/if}
+        </div>
         <p class="text-muted flex items-center gap-2 text-sm" role="status">
           <span
             class={[

@@ -141,6 +141,11 @@ again at once. The same warning applies
 as for `--listen`: nothing is encrypted, so keep it to a network you trust. `--web 127.0.0.1:8378`
 limits it to the machine itself.
 
+To install the page on the computer running the service, open `http://127.0.0.1:8378/`
+in Chrome or Edge and choose **Install app** next to **Bulb** or use the browser's install
+menu. The app opens in its own window and still needs `chsmartbulbd` running. It uses the
+existing connection to the bulb. For installation from another computer, use HTTPS.
+
 `--no-token` drops the token for `--web` and `--listen` alike: the page opens straight away and
 the other machines leave `--token` out. Anyone who can reach the machine then controls the light.
 
